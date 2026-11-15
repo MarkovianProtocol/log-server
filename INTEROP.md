@@ -54,6 +54,12 @@ same receipt against a throwaway key for checking the wire format without
 touching any real key; `--real-key` signs with the actual log seed the way
 `log_server.py` does internally.
 
+## What a receipt does not sign
+
+RFC 9942 puts `tree_size` and `leaf_index` in the unprotected header; the signature covers only the Merkle root. The same inclusion path can rebuild the same root for more than one (size, index) pair, so a receipt edited in those fields still verifies. Our receipt for leaf 14290 (issued at size 14309) verifies at every size from 14305 to 14336, and with both fields free at other positions too, for example index 8146 at sizes 8161-8192. It cannot be made to include a different entry. Files and a verifier: https://markovianprotocol.com/measurements/notes/scitt-receipt-size-2026-11-15/ (thread: scitt@ietf.org, "RFC 9942 inclusion receipts: tree-size is not authenticated by the signed root", 15 Nov 2026).
+
+Take size and position from signed data instead: the endpoint builds each receipt against the witnessed checkpoint, whose signed note commits to size and root together. Check that the receipt's root equals that checkpoint's root, as the offline proof (`verify_tlog_proof.py`) and the receipt page at markovianprotocol.com/r/<index> do.
+
 ## Why this is here
 
 A receipt format checked only by the code that emits it has the same
