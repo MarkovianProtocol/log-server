@@ -19,7 +19,7 @@ The witness server stays the single enforcement point: the poller never writes
 witness state, it only submits. A log that shrank or forked gets submitted
 as-is and the server's refusal (400/409/422) is logged loudly.
 """
-import base64, hashlib, json, os, sqlite3, sys, urllib.request, urllib.error
+import base64, concurrent.futures as cf, hashlib, json, os, sqlite3, sys, urllib.request, urllib.error
 
 sys.path.insert(0, os.path.expanduser("~/pb_test/src"))
 from proofbundle.checkpoint import verify_checkpoint, verify_cosignature  # noqa: E402
@@ -135,6 +135,51 @@ def fetch_checkpoint_entries(meta):
     return [line for line in data.split(b"\n") if line]
 
 
+def fetch_pulse_entries(meta, upto):
+    """Logs that publish one JSON file per entry instead of one entries blob.
+
+    notbefore.net/log is the case this was written for: its spec forbids tiles
+    outright ("Do not implement tiles, incremental storage, or a database --
+    recompute from chain/ each time"), and every record is served at
+    chain/pulse-NNNN.json. The leaf is canonical(J(n)) -- the complete parsed
+    object, keys sorted, no spaces, non-ASCII left as-is -- which is the same
+    canonicalisation its signatures already use. Index n-1 is file n, 1-based
+    and dense by construction.
+
+    Verified 2026-09-16: rebuilding all 200 published pulses this way and taking
+    the RFC 6962 MTH reproduced the root notbefore.net signed at size 200,
+    ddtY28ROEbWpxpRwB6pZaFvexJpE8x8Ih2KQPIECg1M=, exactly."""
+    pat = meta["entries_pattern"]
+    out = [None] * upto
+    with cf.ThreadPoolExecutor(max_workers=int(meta.get("fetch_workers", 8))) as ex:
+        futs = {ex.submit(http_get, pat.format(n=n)): n for n in range(1, upto + 1)}
+        for f in cf.as_completed(futs):
+            n = futs[f]
+            out[n - 1] = json.dumps(json.loads(f.result()), sort_keys=True,
+                                    separators=(",", ":"), ensure_ascii=False).encode()
+    if any(x is None for x in out):
+        raise RuntimeError("missing pulses in range 1..%d" % upto)
+    return out
+
+
+def full_root(kind, meta, size):
+    """Recompute the log's root at `size` from everything the log publishes.
+
+    Used at first sight. The alternative is trust-on-first-use: cosign whatever
+    head the log serves and only check consistency from then on, which signs a
+    tree nobody outside the operator has ever checked. Where the log publishes
+    its entries or its hash tiles, that is avoidable -- recompute the root and
+    refuse to cosign if it disagrees. Returns None when the log publishes
+    neither, in which case the caller falls back to TOFU and says so."""
+    if kind == "pulses":
+        return merkle.merkle_tree_hash(fetch_pulse_entries(meta, size))
+    if kind == "checkpoint":
+        return merkle.merkle_tree_hash(fetch_checkpoint_entries(meta)[:size])
+    if kind == "tiles":
+        return TileProver(meta["monitor"], size).hash_range(0, size)
+    return None
+
+
 def fetch_sigsum_checkpoint(meta, origin, pinned_vkey):
     """Sigsum logs speak their own ASCII API, but the log signature IS the Ed25519
     signature over the C2SP checkpoint note for origin sigsum.org/v1/tree/<keyhash>.
@@ -225,10 +270,23 @@ def process(origin, vkey, meta, wname, keyid_hex, pub32):
     if new_size == old_size and new_root == old_root:
         return True, f"unchanged at size {new_size}; nothing to cosign"
 
+    first_sight = ""
     if old_size == 0 or new_size == old_size:
-        proof = []                              # TOFU, or same-size (root equality is the server's check)
+        proof = []                              # same-size: root equality is the server's check
+        if old_size == 0:
+            recomputed = full_root(kind, meta, new_size)
+            if recomputed is None:
+                first_sight = " (trust on first use: log publishes neither entries nor tiles)"
+            elif recomputed != new_root:
+                return False, (f"first sight at size {new_size}: recomputed root "
+                               f"{base64.b64encode(recomputed).decode()} != signed root "
+                               f"{base64.b64encode(new_root).decode()} -- refusing to cosign")
+            else:
+                first_sight = f" (first sight: root recomputed from the log's own {kind} and matched)"
     elif kind == "sigsum":
         proof = sigsum_consistency_proof(meta, old_size, new_size)
+    elif kind == "pulses":
+        proof = merkle.consistency_proof(fetch_pulse_entries(meta, new_size), old_size)
     elif kind == "checkpoint":
         proof = merkle.consistency_proof(fetch_checkpoint_entries(meta)[:new_size], old_size)
     else:
@@ -246,7 +304,7 @@ def process(origin, vkey, meta, wname, keyid_hex, pub32):
     okB, why = verify_like_submit_witnesses(cosig_line, note, wname, keyid_hex, pub32)
     if not (okA and okB):
         return False, f"cosigned {old_size}->{new_size} but VERIFICATION FAILED: pb={okA} sw={why}"
-    return True, f"cosigned {old_size}->{new_size}, cosignature verified ({why})"
+    return True, f"cosigned {old_size}->{new_size}, cosignature verified ({why}){first_sight}"
 
 
 def main():
@@ -259,20 +317,124 @@ def main():
     assert keymat[0] == 0x04 and len(keymat) == 33
     pub32 = keymat[1:]
 
-    failures = 0
-    for origin, meta in poll.items():
+    # Logs are polled CONCURRENTLY. Sequentially, one slow log delays every log behind
+    # it in the cycle, so the interval between cosignatures of any log was really the
+    # time to walk the whole list -- which is how a 15-minute schedule produced gaps up
+    # to 225 minutes on the fastest-growing log (measured from our own /history,
+    # 2026-09-17). Each poll is independent: it reads the log over HTTP, reads our
+    # state read-only, and submits to the witness server, which stays the single
+    # serialization point and updates state atomically. Elapsed time per log is printed
+    # so the next cadence question is answered with numbers instead of a guess.
+    workers = int(os.environ.get("POLL_WORKERS", "6"))
+    t0 = time.time()
+
+    def one(item):
+        origin, meta = item
         vkey = logs.get(origin)
-        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         if not vkey:
-            print(f"{stamp} {origin}: SKIP -- no pinned key in logs.json"); failures += 1; continue
+            return origin, None, False, "SKIP -- no pinned key in logs.json"
+        start = time.time()
         try:
             ok, msg = process(origin, vkey, meta, wname, keyid_hex, pub32)
         except Exception as e:
             ok, msg = False, f"error: {e!r}"
-        print(f"{stamp} {origin}: {'OK' if ok else 'FAIL'} -- {msg}")
+        return origin, time.time() - start, ok, msg
+
+    with cf.ThreadPoolExecutor(max_workers=workers) as ex:
+        results = {r[0]: r for r in ex.map(one, list(poll.items()))}
+
+    failures = 0
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    for origin in poll:                      # config order, so runs are comparable
+        _, elapsed, ok, msg = results[origin]
+        took = f"{elapsed:6.1f}s" if elapsed is not None else "      -"
+        print(f"{stamp} {took} {origin}: {'OK' if ok else 'FAIL'} -- {msg}")
         failures += 0 if ok else 1
+    slowest = max((r for r in results.values() if r[1] is not None),
+                  key=lambda r: r[1], default=None)
+    print(f"{stamp} cycle {time.time() - t0:.1f}s over {len(poll)} logs, {workers} workers"
+          + (f"; slowest {slowest[0]} at {slowest[1]:.1f}s" if slowest else ""))
     sys.exit(1 if failures else 0)
 
 
 if __name__ == "__main__":
     main()
+
+
+# ------------------------- recovery: the log's own current tree -------------------------
+def live_mark(origin, vkey, meta, floor_size, floor_root):
+    """The log's current checkpoint, as a candidate high-water mark for recovery.
+
+    Published marks are written hourly, so a witness recovered from them returns to
+    the last publish and up to an hour of advance reopens: sizes it really did cosign
+    are below the mark again, and a fork it already refused would be accepted a second
+    time. The log itself knows how far it got, and asking it closes that window.
+
+    Taking a mark from the log being marked sounds backwards and is not, because a mark
+    is a floor and nothing else. It makes this witness refuse more, never sign more: the
+    value is written with checkpoint=NULL, so it cannot become a cosignature. A log that
+    inflates its own tree here can only brick itself -- it must then serve its real,
+    smaller tree against a floor it signed for, and get 409 forever. That is a log
+    signing a false statement about its own size, which is exactly what a witness is
+    supposed to refuse, and it is attributable to the log's own key.
+
+    Accepted only when all of these hold, and skipped entirely otherwise:
+      - the checkpoint verifies under the SAME pinned key the cosign path uses,
+      - its origin line matches the origin we asked about,
+      - it is strictly ABOVE the floor (equal size is the server's root-conflict
+        path and must not be quietly adopted here),
+      - the log serves a consistency proof floor -> live that verifies against the
+        floor root we already hold.
+    A floor of 0 is never raised: an origin this witness has no mark for has nothing
+    to roll back to, and adopting the log's word for it would be the trust-on-first-use
+    the startup gate exists to refuse.
+
+    Returns (size, root) or None. Never raises: every failure is a reason to keep the
+    published mark, and an unreachable log must not stop a recovery.
+    """
+    if floor_size <= 0:
+        return None
+    try:
+        kind = meta.get("type", "tiles")
+        if kind == "sigsum":
+            note, _ = fetch_sigsum_checkpoint(meta, origin, vkey)
+        else:
+            note, _ = fetch_tiles_checkpoint(meta)
+        res = verify_checkpoint(note, vkey)
+        if not res["ok"] or res["origin"] != origin:
+            return None
+        size, root = res["tree_size"], res["root"]
+        if size <= floor_size:
+            return None
+        if kind == "sigsum":
+            proof = sigsum_consistency_proof(meta, floor_size, size)
+        elif kind == "pulses":
+            proof = merkle.consistency_proof(fetch_pulse_entries(meta, size), floor_size)
+        elif kind == "checkpoint":
+            proof = merkle.consistency_proof(fetch_checkpoint_entries(meta)[:size], floor_size)
+        else:
+            proof = TileProver(meta["monitor"], size).consistency_proof(floor_size, size)
+        if not merkle.verify_consistency(floor_size, size, proof, floor_root, root):
+            return None
+        return size, root
+    except Exception:
+        return None
+
+
+def live_marks(floors):
+    """live_mark for every pollable origin in ``floors`` ({origin: (size, root)}).
+    Returns {origin: (size, root)} for those that raised. Best effort throughout."""
+    try:
+        logs = W.load_logs()
+        poll = json.load(open(W.POLL_PATH))
+    except Exception:
+        return {}
+    out = {}
+    for origin, (fsize, froot) in floors.items():
+        meta, vkey = poll.get(origin), logs.get(origin)
+        if not meta or not vkey:
+            continue
+        got = live_mark(origin, vkey, meta, fsize, froot)
+        if got:
+            out[origin] = got
+    return out
