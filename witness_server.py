@@ -518,6 +518,13 @@ def about_text(signer, logs):
         "",
     ]
     lines += [
+        "Fixed after outside review: on 27 November 2026 Sepehr Ghanbari (Ario,",
+        "github.com/SepehrGhanbari/Ario) found three defects, all fixed the same day:",
+        "adopting a published mark could lower a stored size in a narrow race; the",
+        "succession tool misread the seed file and could not verify a same-name",
+        "rotation; the log monitor could skip a range when a watch failed. Fixes:",
+        "log-server 6e62d1f, log-monitor d280f12.",
+        "",
         "Who runs it: Colin Winter, Markovian Protocol (SigmaSynth LLC),",
         "hello@markovianprotocol.com. It runs on a Hetzner Cloud virtual machine in",
         "Finland (2 vCPU, 4 GB, Ubuntu 22.04), the same machine as the Markovian",
