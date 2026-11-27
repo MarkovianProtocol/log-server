@@ -785,7 +785,11 @@ def _adopt_marks(conn, marks):
                 "INSERT INTO cosigned(origin,size,root,checkpoint,cosigned_note,cosigned_at)"
                 " VALUES(?,?,?,NULL,NULL,?)"
                 " ON CONFLICT(origin) DO UPDATE SET size=excluded.size, root=excluded.root,"
-                " checkpoint=NULL, cosigned_note=NULL, cosigned_at=excluded.cosigned_at",
+                " checkpoint=NULL, cosigned_note=NULL, cosigned_at=excluded.cosigned_at"
+                # 27 Nov 2026: only ever raise. A checkpoint accepted between reconcile and this
+                # write may already hold a larger tree; an unconditional upsert would lower it.
+                # Reported by Sepehr Ghanbari (Ario).
+                " WHERE excluded.size > cosigned.size",
                 (origin, size, root, now))
         conn.commit()
 

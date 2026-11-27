@@ -21,7 +21,18 @@ import base64, hashlib, sys, time
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-def load(path): return Ed25519PrivateKey.from_private_bytes(open(path, 'rb').read()[:32])
+def load(path):
+    """Read a seed the way witness_server.load_signer writes it: base64 text decoding to 32 bytes.
+    27 Nov 2026: this used to take the first 32 raw bytes of the file, i.e. 32 characters of the
+    base64 text, so it signed with the wrong key. Reported by Sepehr Ghanbari (Ario). A raw 32-byte
+    file is still accepted."""
+    data = open(path, 'rb').read()
+    if len(data) == 32:
+        return Ed25519PrivateKey.from_private_bytes(data)
+    seed = base64.b64decode(data.strip(), validate=True)
+    if len(seed) != 32:
+        raise SystemExit(f"{path}: seed must be 32 raw bytes or base64 of 32 bytes, got {len(seed)}")
+    return Ed25519PrivateKey.from_private_bytes(seed)
 def pub(sk): return sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
 def keyhash(name, alg, p): return hashlib.sha256(name.encode() + b'\n' + bytes([alg]) + p).digest()[:4]
 def vkey(name, alg, p): return f"{name}+{keyhash(name, alg, p).hex()}+{base64.b64encode(bytes([alg]) + p).decode()}"
@@ -51,10 +62,16 @@ def verify(note, expected_old_vkey=None):
         name, _, k = fields[which].split('+', 2)
         p = base64.b64decode(k)[1:]
         want = f"— {name} "
-        line = next((l for l in sigs.splitlines() if l.startswith(want)), None)
+        # 27 Nov 2026: pick the signature line by name AND key hash. Matching on name alone took the
+        # first line for both keys, so a same-name key rotation could never verify. Reported by
+        # Sepehr Ghanbari (Ario).
+        kh = keyhash(name, 1, p); line = blob = None
+        for l in sigs.splitlines():
+            if not l.startswith(want): continue
+            try: b = base64.b64decode(l.split(' ', 2)[2])
+            except Exception: continue
+            if b[:4] == kh: line, blob = l, b; break
         if line is None: return False, f'no signature from the {which} key'
-        blob = base64.b64decode(line.split(' ', 2)[2])
-        if blob[:4] != keyhash(name, 1, p): return False, f'{which}: key hash mismatch'
         try: Ed25519PublicKey.from_public_bytes(p).verify(blob[4:], text.encode())
         except Exception: return False, f'{which}: signature does not verify'
         seen.append(name)
